@@ -32,29 +32,42 @@ function parseRange(value: string, size: number) {
   return start <= end ? { start, end } : null;
 }
 
-function sliceStream(body: ReadableStream<Uint8Array>, start: number, end: number) {
-  const reader = body.getReader();
-  let offset = 0;
+const blockSize = 2 * 1024 * 1024;
 
+type WorkerReader = ReadableStreamBYOBReader & {
+  readAtLeast(size: number, buffer: Uint8Array): Promise<ReadableStreamReadResult<Uint8Array>>;
+};
+
+async function sliceStream(body: ReadableStream<Uint8Array>, start: number, end: number, size: number) {
+  if (start === 0 && end === size - 1) return body;
+
+  const reader = body.getReader({ mode: 'byob' }) as WorkerReader;
+  // Workers can fill these blocks in native code without a JS callback for each network chunk.
+  let buffer: Uint8Array = new Uint8Array(Math.min(start, blockSize));
+  let remaining = start;
+  while (remaining > 0) {
+    const block = buffer.subarray(0, Math.min(remaining, buffer.byteLength));
+    const { value } = await reader.readAtLeast(block.byteLength, block);
+    if (!value?.byteLength) throw new Error('Workshop media ended before the requested byte range');
+    remaining -= value.byteLength;
+    buffer = value;
+  }
+
+  remaining = end - start + 1;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      while (offset <= end) {
-        const { done, value } = await reader.read();
-        if (done) {
-          controller.error(new Error('Workshop media ended before the requested byte range'));
-          return;
-        }
-
-        const chunkStart = offset;
-        offset += value.byteLength;
-        if (offset <= start) continue;
-
-        controller.enqueue(value.subarray(Math.max(0, start - chunkStart), end + 1 - chunkStart));
-        if (offset > end) {
-          controller.close();
-          await reader.cancel();
-        }
+      const count = Math.min(remaining, blockSize);
+      const { value } = await reader.readAtLeast(count, new Uint8Array(count));
+      if (!value?.byteLength) {
+        controller.error(new Error('Workshop media ended before the requested byte range'));
         return;
+      }
+
+      remaining -= value.byteLength;
+      controller.enqueue(value);
+      if (remaining === 0) {
+        controller.close();
+        await reader.cancel();
       }
     },
     cancel: reason => reader.cancel(reason),
@@ -115,7 +128,7 @@ async function serve(request: Request, { params }: MediaRoute) {
   }
 
   // Some asset runtimes return a full response even when Range is supplied.
-  const body = range && asset.status === 200 ? sliceStream(asset.body, start, end) : asset.body;
+  const body = range && asset.status === 200 ? await sliceStream(asset.body, start, end, bytes) : asset.body;
   return new Response(body, { status, headers });
 }
 
