@@ -32,46 +32,31 @@ function parseRange(value: string, size: number) {
   return start <= end ? { start, end } : null;
 }
 
-const blockSize = 2 * 1024 * 1024;
+async function servePartialAsset(assets: AssetFetcher, url: URL, headers: Headers, bytes: number, start: number, end: number) {
+  const cache = (caches as CacheStorage & { default: Cache }).default;
+  const cacheUrl = new URL(url);
+  cacheUrl.searchParams.set('workshop-ranges', 'v1');
+  const key = new Request(cacheUrl);
+  const request = new Request(key, { headers: { Range: 'bytes=' + start + '-' + end } });
+  const cached = await cache.match(request);
+  if (cached?.status === 206) return cached;
+  await cached?.body?.cancel();
 
-type WorkerReader = ReadableStreamBYOBReader & {
-  readAtLeast(size: number, buffer: Uint8Array): Promise<ReadableStreamReadResult<Uint8Array>>;
-};
-
-async function sliceStream(body: ReadableStream<Uint8Array>, start: number, end: number, size: number) {
-  if (start === 0 && end === size - 1) return body;
-
-  const reader = body.getReader({ mode: 'byob' }) as WorkerReader;
-  // Workers can fill these blocks in native code without a JS callback for each network chunk.
-  let buffer: Uint8Array = new Uint8Array(Math.min(start, blockSize));
-  let remaining = start;
-  while (remaining > 0) {
-    const block = buffer.subarray(0, Math.min(remaining, buffer.byteLength));
-    const { value } = await reader.readAtLeast(block.byteLength, block);
-    if (!value?.byteLength) throw new Error('Workshop media ended before the requested byte range');
-    remaining -= value.byteLength;
-    buffer = value;
+  const asset = await assets.fetch(new Request(url));
+  if (!asset.ok || !asset.body) {
+    await asset.body?.cancel();
+    return new Response(null, { status: 502 });
   }
 
-  remaining = end - start + 1;
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const count = Math.min(remaining, blockSize);
-      const { value } = await reader.readAtLeast(count, new Uint8Array(count));
-      if (!value?.byteLength) {
-        controller.error(new Error('Workshop media ended before the requested byte range'));
-        return;
-      }
-
-      remaining -= value.byteLength;
-      controller.enqueue(value);
-      if (remaining === 0) {
-        controller.close();
-        await reader.cancel();
-      }
-    },
-    cancel: reason => reader.cancel(reason),
-  });
+  // The edge cache serves byte ranges natively once it has a complete asset of known length.
+  const fullHeaders = new Headers(headers);
+  fullHeaders.delete('Content-Range');
+  fullHeaders.set('Content-Length', String(bytes));
+  await cache.put(key, new Response(asset.body, { headers: fullHeaders }));
+  const partial = await cache.match(request);
+  if (partial?.status === 206) return partial;
+  await partial?.body?.cancel();
+  return new Response(null, { status: 502 });
 }
 
 async function serve(request: Request, { params }: MediaRoute) {
@@ -119,17 +104,15 @@ async function serve(request: Request, { params }: MediaRoute) {
   }
 
   const url = new URL('/workshop-assets/media/' + file, request.url);
-  const asset = await assets.fetch(new Request(url, {
-    headers: range ? { Range: 'bytes=' + start + '-' + end } : undefined,
-  }));
+  if (range && (start !== 0 || end !== bytes - 1)) {
+    return servePartialAsset(assets, url, headers, bytes, start, end);
+  }
+  const asset = await assets.fetch(new Request(url));
   if (!asset.ok || !asset.body) {
     await asset.body?.cancel();
     return new Response(null, { status: 502 });
   }
-
-  // Some asset runtimes return a full response even when Range is supplied.
-  const body = range && asset.status === 200 ? await sliceStream(asset.body, start, end, bytes) : asset.body;
-  return new Response(body, { status, headers });
+  return new Response(asset.body, { status, headers });
 }
 
 export const GET = serve;
