@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "main": "workshop-worker.ts",
+  "main": ".open-next/worker.js",
   "name": "vertical-moment-website",
   "routes": [
     {
