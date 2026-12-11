@@ -50,9 +50,9 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261008.1",
-    "@opennextjs/cloudflare": "1.20.17",
-    "@serwist/cli": "^9.5.13",
-    "@serwist/next": "^9.5.13",
+    "@opennextjs/cloudflare": "1.21.0",
+    "@serwist/cli": "^9.6.0",
+    "@serwist/next": "^9.6.0",
     "@types/node": "^20.14.15",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
